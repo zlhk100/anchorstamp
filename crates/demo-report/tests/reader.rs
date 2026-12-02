@@ -66,6 +66,7 @@ impl Case {
         Command::new(env!("CARGO_BIN_EXE_anchorstamp-reader"))
             .args(["--claims", &p("claims.bin"), "--k-bundle", &p("bundle"), "--ak", &p("ak.der")])
             .args(["--scope", "1001"])
+            .args(if more.contains(&"--path") { &[][..] } else { &["--path", "direct"][..] })
             .args(more)
             .output()
             .unwrap()
@@ -179,6 +180,12 @@ fn unusable_inputs_give_no_report() {
         assert_eq!(o.status.code(), Some(3), "{bad:?}");
         assert!(o.stdout.is_empty());
     }
+    let p = |f: &str| c.dir.join(f).display().to_string();
+    let o = Command::new(env!("CARGO_BIN_EXE_anchorstamp-reader"))
+        .args(["--claims", &p("claims.bin"), "--k-bundle", &p("bundle"), "--ak", &p("ak.der"), "--scope", "1001"])
+        .output()
+        .unwrap();
+    assert_eq!((o.status.code(), o.stdout.len()), (Some(3), 0), "the path has no default");
     let o = Command::new(env!("CARGO_BIN_EXE_anchorstamp-reader")).output().unwrap();
     assert_eq!((o.status.code(), o.stdout.len()), (Some(3), 0));
 }

@@ -17,7 +17,7 @@ use anchorstamp_verify::DeclaredPath;
 use demo_report::{ReaderId, ReaderInputs, exit_class, parse_hex, render_reader};
 
 const USAGE: &str = "usage: anchorstamp-reader --claims <file> --k-bundle <dir> --ak <der> \
---scope <uid>[,<uid>...] [--nonce <hex>] [--s-stream <file>] [--path direct|relayed:<n>]";
+--scope <uid>[,<uid>...] --path direct|relayed:<n> [--nonce <hex>] [--s-stream <file>]";
 
 fn fail(why: &str) -> ! {
     eprintln!("anchorstamp-reader: {why}");
@@ -44,12 +44,11 @@ fn main() {
             fail(USAGE);
         }
     }
-    let [Some(claims), Some(bundle), Some(ak), Some(scope), nonce, stream, path] = given else { fail(USAGE) };
+    let [Some(claims), Some(bundle), Some(ak), Some(scope), nonce, stream, Some(path)] = given else { fail(USAGE) };
     let scope: Option<Vec<u32>> = scope.split(',').map(|u| u.parse().ok()).collect();
     let Some(scope) = scope else { fail("--scope: not a list of uids") };
     let nonce = nonce.map(|v| parse_hex(v).unwrap_or_else(|| fail("--nonce: not hex")));
-    let path = path.map_or(Some(DeclaredPath::Direct), |v| parse_path(v));
-    let Some(path) = path else { fail("--path: not direct or relayed:<n>") };
+    let Some(path) = parse_path(path) else { fail("--path: not direct or relayed:<n>") };
     let input = ReaderInputs::read(
         &PathBuf::from(claims),
         &PathBuf::from(bundle),
