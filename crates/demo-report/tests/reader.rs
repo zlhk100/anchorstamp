@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use anchorstamp_observe_audit::emit::frame;
+use anchorstamp_observe_audit::emit::{Chain, exe_digest, frame};
+use anchorstamp_observe_audit::parse::{Arch, Exec};
 use demo_report::*;
 
 const VECTORS: &str = include_str!("../../../verify/vectors/vectors-b.txt");
@@ -203,4 +204,141 @@ fn a_software_stream_is_read_and_refused_like_the_rest() {
     assert!(t.contains("sources: S (stream), K (bundle)"), "{t}");
     std::fs::write(&s, [0, 0, 0, 9, 1]).unwrap();
     assert_eq!(c.run(&["--s-stream", s.to_str().unwrap()]).status.code(), Some(3));
+}
+
+// ---- one fixture per exit rule --------------------------------------------
+
+const BOOT: [u8; 16] = [0xb0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// The claim of every vector used here: pid 4242, [2000, 3000].
+fn claimed_exec() -> Exec {
+    Exec {
+        time_ms: 0,
+        serial: 0,
+        arch: Arch::X86_64,
+        syscall: 59,
+        pid: 4242,
+        ppid: 1,
+        exe: b"/usr/bin/true".to_vec(),
+        line_truncated: false,
+    }
+}
+
+/// A stream that agrees with that claim.
+fn agreeing() -> Vec<u8> {
+    let mut c = Chain::new([0x11; 16]);
+    let mut s = frame(&c.instance_start(BOOT, 1000, 100));
+    s.extend(frame(&c.exec(&claimed_exec(), 2400, 2500)));
+    s
+}
+
+fn with_stream(c: &Case, s: &[u8]) -> Output {
+    let p = c.dir.join("s.bin");
+    std::fs::write(&p, s).unwrap();
+    c.run(&["--s-stream", p.to_str().unwrap()])
+}
+
+fn exits(o: &Output, code: i32, words: &[&str]) {
+    let t = text(o);
+    assert_eq!(o.status.code(), Some(code), "{t}");
+    for w in words {
+        assert!(t.contains(w), "missing {w}: {t}");
+    }
+}
+
+fn append(c: &Case, f: &str, bytes: &[u8]) {
+    let mut b = std::fs::read(c.dir.join(f)).unwrap();
+    b.extend_from_slice(bytes);
+    std::fs::write(c.dir.join(f), b).unwrap();
+}
+
+#[test]
+fn a_kernel_gap_is_2() {
+    exits(&case("w12").run(&[]), 2, &["gaps 1, forks 0", "breaks 0"]);
+}
+
+#[test]
+fn a_software_break_is_1() {
+    // the start record of one chain before the exec of another
+    let mut other = Chain::new([0x11; 16]);
+    let start = frame(&other.instance_start(BOOT, 1001, 100));
+    let mut s = start.clone();
+    s.extend(&agreeing()[start.len()..]);
+    exits(&with_stream(&case("w01"), &s), 1, &["chain breaks 1", "K: CORROBORATED"]);
+}
+
+/// One record of a load, as a measurement list entry.
+fn entry(kind: u8, seq: u64, body: &[u8]) -> Vec<u8> {
+    let mut r = b"ASX2".to_vec();
+    r.push(kind);
+    r.extend_from_slice(&seq.to_le_bytes());
+    r.extend_from_slice(&[0x4c; 16]);
+    r.extend_from_slice(body);
+    let mut dng = b"sha256:\0".to_vec();
+    dng.extend_from_slice(&exe_digest(&r));
+    let mut t = Vec::new();
+    for f in [&dng[..], b"exec\0", &r] {
+        t.extend_from_slice(&u32::try_from(f.len()).unwrap().to_le_bytes());
+        t.extend_from_slice(f);
+    }
+    let mut out = 13u32.to_le_bytes().to_vec();
+    out.extend_from_slice(&[0; 20]);
+    out.extend_from_slice(&7u32.to_le_bytes());
+    out.extend_from_slice(b"ima-buf");
+    out.extend_from_slice(&u32::try_from(t.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(&t);
+    out
+}
+
+fn lost(count: u64) -> Vec<u8> {
+    [count, 1500, 1600].iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+#[test]
+fn a_kernel_fork_is_1() {
+    let c = case("w01");
+    let mut load = 2u16.to_le_bytes().to_vec();
+    load.extend_from_slice(&1000u64.to_le_bytes());
+    let mut list = entry(2, 0, &load);
+    list.extend(entry(5, 1, &1100u64.to_le_bytes()));
+    list.extend(entry(3, 2, &lost(1)));
+    list.extend(entry(3, 2, &lost(2))); // a second record with one seq
+    std::fs::write(c.dir.join("bundle/ima.bin"), list).unwrap();
+    for n in 1..=2 {
+        for f in [format!("quote-{n}.msg"), format!("quote-{n}.sig"), format!("pcr7-{n}.bin")] {
+            std::fs::remove_file(c.dir.join("bundle").join(f)).unwrap();
+        }
+    }
+    exits(&c.run(&[]), 1, &["gaps 0, forks 1", "Evidence broken (load 4c4c4c4c: two distinct records with one seq"]);
+}
+
+#[test]
+fn disagreement_on_one_source_is_1_beside_agreement_on_the_other() {
+    exits(&with_stream(&case("w02"), &agreeing()), 1, &["S: CORROBORATED", "K: CONTRADICTED (subject mismatch)"]);
+}
+
+#[test]
+fn agreement_on_the_software_source_alone_is_0() {
+    exits(&with_stream(&case("w04"), &agreeing()), 0, &["S: CORROBORATED", "K: NOTHING TO COMPARE", "breaks 0"]);
+}
+
+#[test]
+fn zero_claims_is_2() {
+    let c = case("w01");
+    std::fs::write(c.dir.join("claims.bin"), b"").unwrap();
+    exits(&c.run(&[]), 2, &["claims (0)"]);
+}
+
+#[test]
+fn a_cut_measurement_list_is_a_report_and_2() {
+    let c = case("w01");
+    append(&c, "bundle/ima.bin", &[13, 0, 0]);
+    exits(&c.run(&[]), 2, &["measurement list unreadable after entry", "K: ", "statements"]);
+}
+
+#[test]
+fn a_cut_claims_file_is_a_report_and_2() {
+    let c = case("w01");
+    append(&c, "claims.bin", &[0, 0, 0, 9, 1]);
+    exits(&c.run(&[]), 2, &["claims file unreadable after record 1", "K: CORROBORATED"]);
 }
