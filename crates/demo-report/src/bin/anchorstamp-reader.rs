@@ -5,9 +5,10 @@
 //!
 //! Every input is named on the command line. The attestation key is the
 //! operator's pinned key (DER `SubjectPublicKeyInfo`), never the bundle's
-//! copy. Exit: 3 an input missing, unreadable or unparsable, and no
+//! copy. Exit: 3 an input missing, unreadable or yielding nothing, and no
 //! report; 1 a claim disagrees or a source is broken; 0 at least one
-//! claim, every one corroborated, nothing broken and no gap; 2 otherwise.
+//! claim, every one corroborated, nothing broken, no gap and no input cut
+//! partway; 2 otherwise.
 
 use std::path::PathBuf;
 use std::process::exit;

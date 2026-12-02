@@ -93,8 +93,8 @@ fn fixture_plus(add: impl FnOnce(&mut Chain) -> Vec<u8>) -> Inputs {
 #[test]
 fn the_first_line_declares_the_reader() {
     let r = render("fixture", &fixture());
-    assert_eq!(r.lines().next(), Some("anchorstamp specification 0.6, layout 1, reader"));
-    assert_eq!(DECLARATION, "anchorstamp specification 0.6, layout 1, reader");
+    assert_eq!(r.lines().next(), Some("anchorstamp specification 0.7, layout 1, reader"));
+    assert_eq!(DECLARATION, "anchorstamp specification 0.7, layout 1, reader");
 }
 
 #[test]

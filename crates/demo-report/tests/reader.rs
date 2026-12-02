@@ -188,6 +188,8 @@ fn a_software_stream_is_read_and_refused_like_the_rest() {
     let c = case("w01");
     let s = c.dir.join("s.bin");
     std::fs::write(&s, b"").unwrap();
+    assert_eq!(c.run(&["--s-stream", s.to_str().unwrap()]).status.code(), Some(3));
+    std::fs::write(&s, [0, 0, 0, 1, 7]).unwrap();
     let t = text(&c.run(&["--s-stream", s.to_str().unwrap()]));
     assert!(t.contains("sources: S (stream), K (bundle)"), "{t}");
     std::fs::write(&s, [0, 0, 0, 9, 1]).unwrap();

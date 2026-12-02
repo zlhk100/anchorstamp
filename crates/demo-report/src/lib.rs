@@ -28,7 +28,7 @@ use anchorstamp_verify::{
 };
 
 /// What this report declares itself to be: its first line.
-pub const DECLARATION: &str = "anchorstamp specification 0.6, layout 1, reader";
+pub const DECLARATION: &str = "anchorstamp specification 0.7, layout 1, reader";
 
 /// Largest record length a frame may declare.
 pub const FRAME_MAX: usize = 65_536;
@@ -900,11 +900,13 @@ pub struct ReaderInputs {
     pub reader: ReaderId,
     /// The files read, the kernel source's apart.
     pub files: Vec<FileDigest>,
+    /// Inputs read only in part, and why.
+    pub notes: Vec<String>,
 }
 
 impl ReaderInputs {
     /// # Errors
-    /// An input is missing, was not read whole, or does not parse.
+    /// An input is missing, unreadable, or yields nothing from its start.
     pub fn read(
         claims: &Path,
         bundle: &Path,
@@ -918,9 +920,10 @@ impl ReaderInputs {
         let mut files = Vec::new();
         let framed = |p: &Path, notes: &mut Vec<String>, files: &mut Vec<FileDigest>| {
             let b = read_noted(p, notes, files).ok_or_else(|| format!("{}: missing or unreadable", p.display()))?;
+            // cut partway is reported, not refused
             match frames(&b).unreadable_after {
-                Some(n) => Err(format!("{}: unparsable after record {n}", p.display())),
-                None => Ok(b),
+                Some(0) => Err(format!("{}: unparsable from its start", p.display())),
+                _ => Ok(b),
             }
         };
         let claim_bytes = framed(claims, &mut notes, &mut files)?;
@@ -938,9 +941,6 @@ impl ReaderInputs {
                 return Err(format!("{}: quote {n} is not whole", bundle.join(f).display()));
             }
         }
-        if let Some(why) = notes.first() {
-            return Err(why.clone());
-        }
         if k::parse_ak(&kernel.ak).is_none() {
             return Err(format!("{}: not a usable attestation key", ak.display()));
         }
@@ -950,8 +950,11 @@ impl ReaderInputs {
         if kernel.interval_s.is_none() {
             return Err(format!("{}: unparsable", bundle.join("interval").display()));
         }
-        if let Some(n) = kernel.evidence().facts.list_unreadable_after {
-            return Err(format!("{}: unparsable after entry {n}", bundle.join("ima.bin").display()));
+        if kernel.list.is_empty() || kernel.evidence().facts.list_unreadable_after == Some(0) {
+            return Err(format!("{}: no entry can be read", bundle.join("ima.bin").display()));
+        }
+        if sightings.as_ref().is_some_and(Vec::is_empty) {
+            return Err("the software stream holds no record".into());
         }
         Ok(ReaderInputs {
             claims: claim_bytes,
@@ -961,12 +964,23 @@ impl ReaderInputs {
             path,
             reader: ReaderId::default(),
             files,
+            notes,
         })
+    }
+
+    /// Some input stops partway.
+    fn cut(&self) -> bool {
+        let framed = |b: &[u8]| frames(b).unreadable_after.is_some();
+        !self.notes.is_empty()
+            || framed(&self.claims)
+            || self.sightings.as_deref().is_some_and(framed)
+            || self.kernel.evidence().facts.list_unreadable_after.is_some()
     }
 }
 
 /// The exit class: 1 a claim disagrees or a source is broken; 0 at least
-/// one claim, every one corroborated, nothing broken, no gap; else 2.
+/// one claim, every one corroborated, nothing broken, no gap, no input cut
+/// partway; else 2.
 #[must_use]
 pub fn exit_class(input: &ReaderInputs) -> i32 {
     let mut sources = vec![input.kernel.evidence()];
@@ -983,7 +997,8 @@ pub fn exit_class(input: &ReaderInputs) -> i32 {
         return 1;
     }
     let corroborated = outcomes.iter().all(|o| o.iter().any(|k| matches!(k, Kind::Agrees { .. })));
-    if !claims.is_empty() && corroborated && sources.iter().all(|ev| ev.gaps == 0) { 0 } else { 2 }
+    let whole = sources.iter().all(|ev| ev.gaps == 0) && !input.cut();
+    if !claims.is_empty() && corroborated && whole { 0 } else { 2 }
 }
 
 /// Render the report of `anchorstamp-reader`.
@@ -1001,6 +1016,9 @@ pub fn render_reader(input: &ReaderInputs) -> String {
     let sources = if s_ev.is_some() { "S (stream), K (bundle)" } else { "K (bundle); no software stream given" };
     let _ = writeln!(r, "sources: {sources}");
     let _ = writeln!(r, "{ANCHORING}");
+    for n in &input.notes {
+        let _ = writeln!(r, "input file {}", escape_line(n));
+    }
     if let (Some(ev), Some(f)) = (&s_ev, &sf) {
         s_section(&mut r, ev, f, input.path);
     }
