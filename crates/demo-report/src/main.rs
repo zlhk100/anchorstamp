@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-use demo_report::{Inputs, KInputs, ReaderId, render};
+use demo_report::{Inputs, KInputs, ReaderId, parse_hex, render};
 
 const USAGE: &str =
     "usage: demo-report <run-dir> [--bundle <dir> --ak <der> --scope <uid>[,<uid>...] [--nonce <hex>]]";
@@ -19,13 +19,6 @@ const USAGE: &str =
 fn usage() -> ! {
     eprintln!("{USAGE}");
     exit(2)
-}
-
-fn parse_hex(s: &str) -> Option<Vec<u8>> {
-    if s.is_empty() || s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
 }
 
 fn main() {

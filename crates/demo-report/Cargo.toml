@@ -9,6 +9,14 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "demo-report"
+path = "src/main.rs"
+
+[[bin]]
+name = "anchorstamp-reader"
+path = "src/bin/anchorstamp-reader.rs"
+
 [dependencies]
 anchorstamp-core = { path = "../anchorstamp-core" }
 anchorstamp-verify = { path = "../anchorstamp-verify" }

@@ -194,6 +194,15 @@ pub fn parse_boot_id(text: &[u8]) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// Bytes from hex digits; `None` when empty or not hex.
+#[must_use]
+pub fn parse_hex(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
 impl Inputs {
     pub fn read(run: &Path) -> Inputs {
         let mut notes = Vec::new();
@@ -479,10 +488,17 @@ fn record_line(e: &ExecRecord) -> String {
     format!("index {} pid {} ppid {ppid}{uid} {when} exe {}", e.position, e.pid, exec_text(e))
 }
 
-fn s_section(r: &mut String, ev: &Evidence, f: &Frames) {
+fn delivery_words(ev: &Evidence, path: DeclaredPath) -> String {
+    match Delivery::of(path, ev.valid > 0) {
+        Delivery::NothingArrived => "nothing arrived".into(),
+        Delivery::Direct => "direct (declared by the deployment)".into(),
+        Delivery::Relayed { hops } => format!("relayed, {hops} hops (declared by the deployment)"),
+    }
+}
+
+fn s_section(r: &mut String, ev: &Evidence, f: &Frames, path: DeclaredPath) {
     let _ = writeln!(r, "\nsource S: the audit observer (profile S, unsigned)");
-    let delivery = if ev.valid == 0 { "nothing arrived" } else { "direct (declared by the deployment)" };
-    let _ = writeln!(r, "  delivery path: {delivery}");
+    let _ = writeln!(r, "  delivery path: {}", delivery_words(ev, path));
     let _ = writeln!(r, "  records read {}, valid {}, excluded {}", f.records.len(), ev.valid, ev.excluded);
     let _ = writeln!(r, "  gaps {}, chain breaks {}, forks {}", ev.gaps, ev.breaks, ev.forks);
     if let Some(n) = f.unreadable_after {
@@ -583,7 +599,14 @@ fn bound_lines(r: &mut String, ev: &Evidence, k: &KInputs, matching: &[Matching]
     };
 }
 
-fn k_section(r: &mut String, ev: &Evidence, k: &KInputs, id: &ReaderId, files: &[FileDigest]) {
+fn k_section(
+    r: &mut String,
+    ev: &Evidence,
+    k: &KInputs,
+    id: &ReaderId,
+    files: &[FileDigest],
+    path: DeclaredPath,
+) {
     let fx = &ev.facts;
     let _ = writeln!(r, "\nsource K: kernel exec records in IMA, PCR 13 (profile K)");
     let _ = writeln!(r, "  bundle: {}", escape(k.label.as_bytes()));
@@ -603,8 +626,7 @@ fn k_section(r: &mut String, ev: &Evidence, k: &KInputs, id: &ReaderId, files: &
     let _ = writeln!(r, "  endorsement: {LOCAL_PIN}");
     let all: Vec<&FileDigest> = files.iter().chain(&k.files).collect();
     identity_lines(r, id, &all, &k.ak);
-    let delivery = if ev.valid == 0 { "nothing arrived" } else { "direct (declared by the deployment)" };
-    let _ = writeln!(r, "  delivery path: {delivery}");
+    let _ = writeln!(r, "  delivery path: {}", delivery_words(ev, path));
     let matching = k.matching();
     let _ = writeln!(r, "  quotes {}, valid {}", fx.quotes, fx.quotes_valid);
     let _ = writeln!(r, "  PCR-13 entries {}, attested {}", fx.entries, fx.attested);
@@ -674,8 +696,15 @@ fn records(ev: &Evidence) -> Vec<(&anchorstamp_verify::Instance, &ExecRecord)> {
     ev.instances.iter().flat_map(|i| i.records.iter().map(move |e| (i, e))).collect()
 }
 
-fn claim_lines(r: &mut String, name: &str, ev: &Evidence, claim: &[u8], interval: Option<u32>) {
-    let o = join(Some(claim), ev, DeclaredPath::Direct);
+fn claim_lines(
+    r: &mut String,
+    name: &str,
+    ev: &Evidence,
+    claim: &[u8],
+    interval: Option<u32>,
+    path: DeclaredPath,
+) {
+    let o = join(Some(claim), ev, path);
     let c = Claim::parse(claim);
     let _ = writeln!(r, "    {name}: {}", verdict_words(&o, ev, c.as_ref()));
     if matches!(o.kind, Kind::Agrees { .. } | Kind::Disagrees { .. }) {
@@ -737,6 +766,34 @@ fn status_field(text: Option<&String>, field: &str) -> Option<u64> {
     text?.lines().find_map(|l| l.strip_prefix(field)?.strip_prefix(' ')?.trim().parse().ok())
 }
 
+/// The claims: one outcome per claim per source.
+fn claims_section(
+    r: &mut String,
+    cf: &Frames,
+    s_ev: Option<&Evidence>,
+    k_ev: Option<&Evidence>,
+    path: DeclaredPath,
+) {
+    let _ = writeln!(r, "\nclaims ({})", cf.records.len());
+    if let Some(n) = cf.unreadable_after {
+        let _ = writeln!(r, "  claims file unreadable after record {n}");
+    }
+    let interval = k_ev.and_then(|e| e.facts.interval_s);
+    for (n, c) in cf.records.iter().enumerate() {
+        let head = match Claim::parse(c) {
+            Some(p) => format!("pid {} window [{}, {}] boot {}", p.pid, p.t0, p.t_reap, hex(&p.boot)),
+            None => "not a LINUX_EXEC reference".into(),
+        };
+        let _ = writeln!(r, "  #{} {head}", n + 1);
+        if let Some(ev) = s_ev {
+            claim_lines(r, "S", ev, c, None, path);
+        }
+        if let Some(ev) = k_ev {
+            claim_lines(r, "K", ev, c, interval, path);
+        }
+    }
+}
+
 /// Render the report.
 pub fn render(run_label: &str, input: &Inputs) -> String {
     let mut r = String::new();
@@ -756,28 +813,12 @@ pub fn render(run_label: &str, input: &Inputs) -> String {
         let _ = writeln!(r, "input file {}", escape_line(n));
     }
 
-    s_section(&mut r, &s_ev, &sf);
+    s_section(&mut r, &s_ev, &sf, DeclaredPath::Direct);
     if let (Some(ev), Some(k)) = (&k_ev, &input.kernel) {
-        k_section(&mut r, ev, k, &input.reader, &input.files);
+        k_section(&mut r, ev, k, &input.reader, &input.files, DeclaredPath::Direct);
     }
 
-    // claims: one outcome per claim per source
-    let _ = writeln!(r, "\nclaims ({})", cf.records.len());
-    if let Some(n) = cf.unreadable_after {
-        let _ = writeln!(r, "  claims file unreadable after record {n}");
-    }
-    let interval = k_ev.as_ref().and_then(|e| e.facts.interval_s);
-    for (n, c) in cf.records.iter().enumerate() {
-        let head = match Claim::parse(c) {
-            Some(p) => format!("pid {} window [{}, {}] boot {}", p.pid, p.t0, p.t_reap, hex(&p.boot)),
-            None => "not a LINUX_EXEC reference".into(),
-        };
-        let _ = writeln!(r, "  #{} {head}", n + 1);
-        claim_lines(&mut r, "S", &s_ev, c, None);
-        if let Some(ev) = &k_ev {
-            claim_lines(&mut r, "K", ev, c, interval);
-        }
-    }
+    claims_section(&mut r, &cf, Some(&s_ev), k_ev.as_ref(), DeclaredPath::Direct);
 
     // unclaimed, per source
     let _ = writeln!(r, "\nunclaimed execs");
@@ -827,7 +868,12 @@ pub fn render(run_label: &str, input: &Inputs) -> String {
         }
     }
 
-    // standing statements
+    statements(&mut r);
+    r
+}
+
+/// The standing statements, on every report.
+fn statements(r: &mut String) {
     let _ = writeln!(r, "\nstatements");
     for s in [
         TRUNCATION_WINDOW,
@@ -842,6 +888,130 @@ pub fn render(run_label: &str, input: &Inputs) -> String {
     ] {
         let _ = writeln!(r, "  {s}");
     }
+}
+
+/// Everything `anchorstamp-reader` reads, whole and parsed.
+pub struct ReaderInputs {
+    pub claims: Vec<u8>,
+    pub claims_label: String,
+    pub kernel: KInputs,
+    pub sightings: Option<Vec<u8>>,
+    pub path: DeclaredPath,
+    pub reader: ReaderId,
+    /// The files read, the kernel source's apart.
+    pub files: Vec<FileDigest>,
+}
+
+impl ReaderInputs {
+    /// # Errors
+    /// An input is missing, was not read whole, or does not parse.
+    pub fn read(
+        claims: &Path,
+        bundle: &Path,
+        ak: &Path,
+        scope: Vec<u32>,
+        nonce: Option<Vec<u8>>,
+        stream: Option<&Path>,
+        path: DeclaredPath,
+    ) -> Result<ReaderInputs, String> {
+        let mut notes = Vec::new();
+        let mut files = Vec::new();
+        let framed = |p: &Path, notes: &mut Vec<String>, files: &mut Vec<FileDigest>| {
+            let b = read_noted(p, notes, files).ok_or_else(|| format!("{}: missing or unreadable", p.display()))?;
+            match frames(&b).unreadable_after {
+                Some(n) => Err(format!("{}: unparsable after record {n}", p.display())),
+                None => Ok(b),
+            }
+        };
+        let claim_bytes = framed(claims, &mut notes, &mut files)?;
+        let sightings = stream.map(|p| framed(p, &mut notes, &mut files)).transpose()?;
+        let kernel = KInputs::read(bundle, ak, scope, nonce, &mut notes);
+        let has = |p: &Path| kernel.files.iter().any(|f| f.name == p.display().to_string());
+        for f in ["ima.bin", "boot_id", "interval"].map(|f| bundle.join(f)).iter().chain([&ak.to_path_buf()]) {
+            if !has(f) {
+                return Err(format!("{}: missing or unreadable", f.display()));
+            }
+        }
+        let n = kernel.quotes.len() + 1;
+        for f in [format!("quote-{n}.msg"), format!("quote-{n}.sig"), format!("pcr7-{n}.bin")] {
+            if bundle.join(&f).symlink_metadata().is_ok() {
+                return Err(format!("{}: quote {n} is not whole", bundle.join(f).display()));
+            }
+        }
+        if let Some(why) = notes.first() {
+            return Err(why.clone());
+        }
+        if k::parse_ak(&kernel.ak).is_none() {
+            return Err(format!("{}: not a usable attestation key", ak.display()));
+        }
+        if kernel.boot_id.is_none() {
+            return Err(format!("{}: unparsable", bundle.join("boot_id").display()));
+        }
+        if kernel.interval_s.is_none() {
+            return Err(format!("{}: unparsable", bundle.join("interval").display()));
+        }
+        if let Some(n) = kernel.evidence().facts.list_unreadable_after {
+            return Err(format!("{}: unparsable after entry {n}", bundle.join("ima.bin").display()));
+        }
+        Ok(ReaderInputs {
+            claims: claim_bytes,
+            claims_label: claims.display().to_string(),
+            kernel,
+            sightings,
+            path,
+            reader: ReaderId::default(),
+            files,
+        })
+    }
+}
+
+/// The exit class: 1 a claim disagrees or a source is broken; 0 at least
+/// one claim, every one corroborated, nothing broken, no gap; else 2.
+#[must_use]
+pub fn exit_class(input: &ReaderInputs) -> i32 {
+    let mut sources = vec![input.kernel.evidence()];
+    if let Some(b) = &input.sightings {
+        sources.push(s::build(&frames(b).records));
+    }
+    let claims = frames(&input.claims).records;
+    let outcomes: Vec<Vec<Kind>> = claims
+        .iter()
+        .map(|c| sources.iter().map(|ev| join(Some(c), ev, input.path).kind).collect())
+        .collect();
+    let disagrees = outcomes.iter().flatten().any(|k| matches!(k, Kind::Disagrees { .. }));
+    if disagrees || sources.iter().any(|ev| ev.breaks > 0 || ev.forks > 0) {
+        return 1;
+    }
+    let corroborated = outcomes.iter().all(|o| o.iter().any(|k| matches!(k, Kind::Agrees { .. })));
+    if !claims.is_empty() && corroborated && sources.iter().all(|ev| ev.gaps == 0) { 0 } else { 2 }
+}
+
+/// Render the report of `anchorstamp-reader`.
+#[must_use]
+pub fn render_reader(input: &ReaderInputs) -> String {
+    let mut r = String::new();
+    let cf = frames(&input.claims);
+    let sf = input.sightings.as_deref().map(frames);
+    let s_ev = sf.as_ref().map(|f| s::build(&f.records));
+    let k_ev = input.kernel.evidence();
+    let _ = writeln!(r, "{DECLARATION}");
+    let _ = writeln!(r, "anchorstamp report");
+    let _ = writeln!(r, "claims: {}", escape_line(&input.claims_label));
+    let _ = writeln!(r, "scheme: LINUX_EXEC");
+    let sources = if s_ev.is_some() { "S (stream), K (bundle)" } else { "K (bundle); no software stream given" };
+    let _ = writeln!(r, "sources: {sources}");
+    let _ = writeln!(r, "{ANCHORING}");
+    if let (Some(ev), Some(f)) = (&s_ev, &sf) {
+        s_section(&mut r, ev, f, input.path);
+    }
+    k_section(&mut r, &k_ev, &input.kernel, &input.reader, &input.files, input.path);
+    claims_section(&mut r, &cf, s_ev.as_ref(), Some(&k_ev), input.path);
+    let _ = writeln!(r, "\nunclaimed execs");
+    if let Some(ev) = &s_ev {
+        unclaimed_lines(&mut r, "S: every exec sighting", ev, &cf.records, &[]);
+    }
+    unclaimed_lines(&mut r, "K: execs in scope", &k_ev, &cf.records, &input.kernel.scope);
+    statements(&mut r);
     r
 }
 
