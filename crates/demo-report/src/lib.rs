@@ -228,7 +228,8 @@ impl KInputs {
 }
 
 pub const TRUNCATION_WINDOW: &str = "Records after the last one shown cannot be distinguished from none: a stream may have been cut short.";
-pub const OUTSIDE_READER: &str = "This reader runs outside the measured account.";
+pub const OUTSIDE_READER: &str =
+    "This reader must run outside the measured account; it does not check where it runs.";
 pub const SELF_DECLARED: &str =
     "The software observer's position and coverage mode are self-declared and corroborated by nothing.";
 pub const LIBRARY: &str =
