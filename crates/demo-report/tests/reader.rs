@@ -139,7 +139,9 @@ fn no_quote_and_a_quoteless_bundle() {
             std::fs::remove_file(c.dir.join("bundle").join(f)).unwrap();
         }
     }
-    assert!(text(&c.run(&[])).contains(NO_QUOTE));
+    let t = text(&c.run(&[]));
+    assert!(t.contains(NO_QUOTE) && t.contains(KERNEL_CODE_NO_QUOTE), "{t}");
+    assert!(!t.contains(KERNEL_CODE) && !t.contains("PCR 7 (quoted"), "{t}");
 }
 
 #[test]

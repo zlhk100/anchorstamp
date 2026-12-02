@@ -319,6 +319,8 @@ pub const OUTSIDE_READER: &str =
 pub const LOCAL_PIN: &str = "the operator's local pin: proves to the operator, not to a relying party that does not trust the operator.";
 pub const KERNEL_CODE: &str = "Nothing in this evidence shows that root cannot load kernel code: kernel lockdown and module \
 signature enforcement are not appraised (BootConfigUnappraised); the quoted PCR 7 is given.";
+pub const KERNEL_CODE_NO_QUOTE: &str = "Nothing in this evidence shows that root cannot load kernel code: kernel lockdown and module \
+signature enforcement are not appraised (BootConfigUnappraised); no matching quote, so no PCR 7 value is given.";
 pub const NO_QUOTE: &str = "No matching quote: nothing is anchored; the record rests on the operator's word.";
 pub const NO_LOSS: &str = "No losses recorded; every load has ARMED and UNLOAD.";
 pub const NONCE_LAST: &str = "That quote carries the relying party's nonce: nothing extended before the nonce was issued \
@@ -637,7 +639,8 @@ fn k_section(
     };
     let _ = writeln!(r, "  tail: {tail}");
     bound_lines(r, ev, k, &matching);
-    let _ = writeln!(r, "  RootCanInsert: {}. {KERNEL_CODE}", cap_words(Cap::RootCanInsert));
+    let code = if matching.is_empty() { KERNEL_CODE_NO_QUOTE } else { KERNEL_CODE };
+    let _ = writeln!(r, "  RootCanInsert: {}. {code}", cap_words(Cap::RootCanInsert));
     let interval = match fx.interval_s {
         None => "not recorded".to_string(),
         Some(0) => "a single round".to_string(),
@@ -654,7 +657,8 @@ fn k_section(
     let _ = writeln!(r, "  boot id (as the collector copied it): {boot}");
     let resets: Vec<String> = fx.reset_counts.iter().map(u32::to_string).collect();
     let _ = writeln!(r, "  resetCount of the valid quotes: {}", resets.join(" "));
-    for p in &fx.pcr7 {
+    // with no matching quote the statement above says none is given
+    for p in fx.pcr7.iter().filter(|_| !matching.is_empty()) {
         let _ = writeln!(r, "  PCR 7 (quoted, not appraised): {}", hex(p));
     }
     let _ = writeln!(r, "  excluded (entries and quotes) {}, gaps {}, forks {}", ev.excluded, ev.gaps, ev.forks);
