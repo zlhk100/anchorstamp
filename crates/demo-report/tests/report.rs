@@ -76,6 +76,8 @@ fn fixture() -> Inputs {
         },
         kernel: None,
         notes: vec![],
+        reader: ReaderId::default(),
+        files: vec![],
     }
 }
 
@@ -91,14 +93,14 @@ fn fixture_plus(add: impl FnOnce(&mut Chain) -> Vec<u8>) -> Inputs {
 #[test]
 fn the_first_line_declares_the_reader() {
     let r = render("fixture", &fixture());
-    assert_eq!(r.lines().next(), Some("anchorstamp specification 0.4, layout 1, reader"));
-    assert_eq!(DECLARATION, "anchorstamp specification 0.4, layout 1, reader");
+    assert_eq!(r.lines().next(), Some("anchorstamp specification 0.6, layout 1, reader"));
+    assert_eq!(DECLARATION, "anchorstamp specification 0.6, layout 1, reader");
 }
 
 #[test]
 fn statements_always_printed() {
     let empty =
-        Inputs { sightings: vec![], claims: vec![], harness: Harness::default(), kernel: None, notes: vec![] };
+        Inputs { sightings: vec![], claims: vec![], harness: Harness::default(), kernel: None, notes: vec![], reader: ReaderId::default(), files: vec![] };
     for r in [render("fixture", &fixture()), render("empty", &empty)] {
         for s in [
             TRUNCATION_WINDOW,
@@ -171,7 +173,8 @@ fn tampered_and_cut_streams_are_reported() {
 #[test]
 fn wording_stays_inside_the_outcome() {
     for f in [fixture(), with_kernel()] {
-        let r = render("fixture", &f).to_lowercase();
+        // the required statements are fixed text, checked by their own tests
+        let r = render("fixture", &f).replace(LOCAL_PIN, "").to_lowercase();
         let (body, statements) = r.split_once("\nstatements\n").unwrap();
         let words = |t: &str| -> Vec<String> {
             t.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
@@ -298,6 +301,7 @@ fn kernel_inputs(ak: Vec<u8>) -> KInputs {
         ak_label: "ak-pinned.der".into(),
         scope: vec![1001],
         nonce: Some(vec![0x22; 16]),
+        files: vec![],
     }
 }
 

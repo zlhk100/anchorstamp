@@ -12,6 +12,7 @@ license.workspace = true
 [dependencies]
 anchorstamp-core = { path = "../anchorstamp-core" }
 anchorstamp-verify = { path = "../anchorstamp-verify" }
+sha2 = { version = "=0.11.0", default-features = false }
 
 [dev-dependencies]
 # Fixtures are built with the observer's own record builder and a test key.

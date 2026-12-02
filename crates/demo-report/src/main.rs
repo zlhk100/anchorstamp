@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-use demo_report::{Inputs, KInputs, render};
+use demo_report::{Inputs, KInputs, ReaderId, render};
 
 const USAGE: &str =
     "usage: demo-report <run-dir> [--bundle <dir> --ak <der> --scope <uid>[,<uid>...] [--nonce <hex>]]";
@@ -48,6 +48,7 @@ fn main() {
         }
     }
     let mut input = Inputs::read(Path::new(run));
+    input.reader = ReaderId::of_self(env!("CARGO_BIN_NAME"));
     match (bundle, ak, scope) {
         (Some(b), Some(k), Some(s)) => {
             input.kernel = Some(KInputs::read(&b, &k, s, nonce, &mut input.notes));

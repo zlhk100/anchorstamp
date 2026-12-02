@@ -17,6 +17,8 @@ use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use sha2::{Digest as _, Sha256};
+
 use anchorstamp_core::{ENDED_READ_ERROR, ENDED_ROTATED, ENDED_SHRUNK};
 use anchorstamp_verify::exec::{Claim, account, candidate, join, matches, same_boot};
 use anchorstamp_verify::k::{Bundle, Quote};
@@ -26,7 +28,7 @@ use anchorstamp_verify::{
 };
 
 /// What this report declares itself to be: its first line.
-pub const DECLARATION: &str = "anchorstamp specification 0.4, layout 1, reader";
+pub const DECLARATION: &str = "anchorstamp specification 0.6, layout 1, reader";
 
 /// Largest record length a frame may declare.
 pub const FRAME_MAX: usize = 65_536;
@@ -66,6 +68,40 @@ pub struct Harness {
     pub checks: Option<String>,
 }
 
+/// The SHA-256 of one input file as read, by name.
+pub struct FileDigest {
+    pub name: String,
+    pub sha256: [u8; 32],
+}
+
+fn read_noted(path: &Path, notes: &mut Vec<String>, files: &mut Vec<FileDigest>) -> Option<Vec<u8>> {
+    let b = read_input(path, notes)?;
+    files.push(FileDigest { name: path.display().to_string(), sha256: Sha256::digest(&b).into() });
+    Some(b)
+}
+
+/// What the reader says it is: self-stated, not evidence.
+#[derive(Default)]
+pub struct ReaderId {
+    pub name: String,
+    pub version: String,
+    /// None: the executable could not be read.
+    pub exe_sha256: Option<[u8; 32]>,
+}
+
+impl ReaderId {
+    /// The running executable, under the given name.
+    #[must_use]
+    pub fn of_self(name: &str) -> ReaderId {
+        let exe = std::fs::read("/proc/self/exe").ok();
+        ReaderId {
+            name: name.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            exe_sha256: exe.map(|b| Sha256::digest(&b).into()),
+        }
+    }
+}
+
 /// One quote of a bundle, as files.
 pub struct QuoteFiles {
     pub attest: Vec<u8>,
@@ -87,6 +123,8 @@ pub struct KInputs {
     /// The uids whose execs the unclaimed list covers.
     pub scope: Vec<u32>,
     pub nonce: Option<Vec<u8>>,
+    /// The files read for this source.
+    pub files: Vec<FileDigest>,
 }
 
 /// Everything the report reads.
@@ -97,6 +135,9 @@ pub struct Inputs {
     pub kernel: Option<KInputs>,
     /// Input files that were not read whole, and why.
     pub notes: Vec<String>,
+    pub reader: ReaderId,
+    /// The files read, the kernel source's apart.
+    pub files: Vec<FileDigest>,
 }
 
 /// Most bytes read from any one input file.
@@ -156,7 +197,8 @@ pub fn parse_boot_id(text: &[u8]) -> Option<[u8; 16]> {
 impl Inputs {
     pub fn read(run: &Path) -> Inputs {
         let mut notes = Vec::new();
-        let mut rd = |p: &str| read_input(&run.join(p), &mut notes);
+        let mut files = Vec::new();
+        let mut rd = |p: &str| read_noted(&run.join(p), &mut notes, &mut files);
         let sightings = rd("sink/sightings.bin").unwrap_or_default();
         let claims = rd("claims/claims.bin").unwrap_or_default();
         let mut txt = |p: &str| rd(p).map(|b| String::from_utf8_lossy(&b).into_owned());
@@ -166,8 +208,18 @@ impl Inputs {
             agent_log: txt("agent.log"),
             checks: txt("harness-checks.txt"),
         };
-        Inputs { sightings, claims, harness, kernel: None, notes }
+        Inputs { sightings, claims, harness, kernel: None, notes, reader: ReaderId::default(), files }
     }
+}
+
+/// The reader's words for a valid quote that covers no prefix of the list.
+const NO_PREFIX: &str = "matches no prefix of the list";
+
+/// A valid quote that matches a replay value: the entries it covers.
+struct Matching {
+    k: u64,
+    clock: u64,
+    nonced: bool,
 }
 
 impl KInputs {
@@ -181,10 +233,11 @@ impl KInputs {
         nonce: Option<Vec<u8>>,
         notes: &mut Vec<String>,
     ) -> KInputs {
-        let list = read_input(&bundle.join("ima.bin"), notes).unwrap_or_default();
+        let mut files = Vec::new();
+        let list = read_noted(&bundle.join("ima.bin"), notes, &mut files).unwrap_or_default();
         let mut quotes = Vec::new();
         for n in 1.. {
-            let mut f = |name: String| read_input(&bundle.join(name), notes);
+            let mut f = |name: String| read_noted(&bundle.join(name), notes, &mut files);
             let (Some(attest), Some(signature), Some(pcr7)) =
                 (f(format!("quote-{n}.msg")), f(format!("quote-{n}.sig")), f(format!("pcr7-{n}.bin")))
             else {
@@ -192,11 +245,11 @@ impl KInputs {
             };
             quotes.push(QuoteFiles { attest, signature, pcr7 });
         }
-        let boot_id = read_input(&bundle.join("boot_id"), notes).and_then(|b| parse_boot_id(&b));
-        let interval_s = read_input(&bundle.join("interval"), notes)
+        let boot_id = read_noted(&bundle.join("boot_id"), notes, &mut files).and_then(|b| parse_boot_id(&b));
+        let interval_s = read_noted(&bundle.join("interval"), notes, &mut files)
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|s| s.trim().parse().ok());
-        let ak = read_input(ak_path, notes).unwrap_or_default();
+        let ak = read_noted(ak_path, notes, &mut files).unwrap_or_default();
         KInputs {
             label: bundle.display().to_string(),
             list,
@@ -207,12 +260,36 @@ impl KInputs {
             ak_label: ak_path.display().to_string(),
             scope,
             nonce,
+            files,
         }
     }
 
     pub fn evidence(&self) -> Evidence {
-        let quotes: Vec<Quote> = self
+        self.build(&self.quotes)
+    }
+
+    /// The valid quotes that match a replay value, last one last. Each
+    /// quote is checked alone, so its own prefix and clock are known.
+    fn matching(&self) -> Vec<Matching> {
+        let mut out: Vec<Matching> = self
             .quotes
+            .iter()
+            .filter_map(|q| {
+                let f = self.build(std::slice::from_ref(q)).facts;
+                if f.quotes_valid != 1 || f.break_reasons.iter().any(|b| b.ends_with(NO_PREFIX)) {
+                    return None;
+                }
+                let at = k::parse_attest(&q.attest)?;
+                let nonced = self.nonce.as_deref().is_some_and(|n| at.extra_data == n);
+                Some(Matching { k: f.attested, clock: at.clock, nonced })
+            })
+            .collect();
+        out.sort_by_key(|m| (m.k, m.clock));
+        out
+    }
+
+    fn build(&self, quotes: &[QuoteFiles]) -> Evidence {
+        let quotes: Vec<Quote> = quotes
             .iter()
             .map(|q| Quote { attest: &q.attest, signature: &q.signature, pcr7: &q.pcr7 })
             .collect();
@@ -230,6 +307,16 @@ impl KInputs {
 pub const TRUNCATION_WINDOW: &str = "Records after the last one shown cannot be distinguished from none: a stream may have been cut short.";
 pub const OUTSIDE_READER: &str =
     "This reader must run outside the measured account; it does not check where it runs.";
+pub const LOCAL_PIN: &str = "the operator's local pin: proves to the operator, not to a relying party that does not trust the operator.";
+pub const KERNEL_CODE: &str = "Nothing in this evidence shows that root cannot load kernel code: kernel lockdown and module \
+signature enforcement are not appraised (BootConfigUnappraised); the quoted PCR 7 is given.";
+pub const NO_QUOTE: &str = "No matching quote: nothing is anchored; the record rests on the operator's word.";
+pub const NO_LOSS: &str = "No losses recorded; every load has ARMED and UNLOAD.";
+pub const NONCE_LAST: &str = "That quote carries the relying party's nonce: nothing extended before the nonce was issued \
+can have been withheld.";
+pub const NONCE_UNQUOTED: &str = "A nonce was given but no quote carries it: the bound it would give does not hold.";
+pub const NONCE_NONE: &str = "No nonce was given: a later quote, and the records it covers, may exist and be withheld.";
+pub const SCOPE_DECLARED: &str = "declared with the inputs, not bound";
 pub const SELF_DECLARED: &str =
     "The software observer's position and coverage mode are self-declared and corroborated by nothing.";
 pub const LIBRARY: &str =
@@ -430,7 +517,73 @@ fn s_section(r: &mut String, ev: &Evidence, f: &Frames) {
     }
 }
 
-fn k_section(r: &mut String, ev: &Evidence, k: &KInputs) {
+/// The reader, the input files and the attestation key, by digest.
+fn identity_lines(r: &mut String, id: &ReaderId, files: &[&FileDigest], ak: &[u8]) {
+    let exe = id.exe_sha256.map_or("not readable".to_string(), |d| hex(&d));
+    let _ = writeln!(
+        r,
+        "  reader (self-stated, not evidence): {} {}, SHA-256 of its executable {exe}",
+        id.name, id.version
+    );
+    for f in files {
+        let _ = writeln!(r, "  input SHA-256 {} {}", hex(&f.sha256), escape(f.name.as_bytes()));
+    }
+    let _ = writeln!(
+        r,
+        "  attestation key fingerprint (SHA-256 over its SubjectPublicKeyInfo as given): {}",
+        hex(&Sha256::digest(ak))
+    );
+}
+
+fn load_ids<'a>(of: impl Iterator<Item = &'a anchorstamp_verify::Instance>) -> String {
+    let ids: Vec<String> = of.map(|i| hex(&i.id[..4])).collect();
+    if ids.is_empty() { "none".into() } else { ids.join(", ") }
+}
+
+/// What the anchor bounds: the basis, the losses, the nonce.
+fn bound_lines(r: &mut String, ev: &Evidence, k: &KInputs, matching: &[Matching]) {
+    if ev.breaks > 0 || ev.forks > 0 {
+        let why: Vec<String> = ev.facts.break_reasons.iter().map(|b| escape_line(b)).collect();
+        let _ = writeln!(r, "  Evidence broken ({}): no completeness statement is made.", why.join("; "));
+        return;
+    }
+    let after = ev.facts.entries - ev.facts.attested;
+    let _ = match matching.last() {
+        None => writeln!(r, "  {NO_QUOTE}"),
+        Some(m) => {
+            let tail = if after == 0 { ".".to_string() } else { format!("; {after} later records are unanchored.") };
+            writeln!(
+                r,
+                "  Nothing recorded before the last matching quote (TPM clock {}) was removed or altered{tail}",
+                m.clock
+            )
+        }
+    };
+    let missed = ev.instances.iter().flat_map(|i| &i.losses).fold(0u64, |n, l| n.saturating_add(l.count));
+    if missed == 0 && ev.instances.iter().all(|i| i.cov_from.is_some() && i.unloaded) {
+        let _ = writeln!(r, "  {NO_LOSS}");
+    } else {
+        let _ = writeln!(
+            r,
+            "  {missed} execs were counted as lost (LOST); loads without ARMED: {}; loads without UNLOAD: {}.",
+            load_ids(ev.instances.iter().filter(|i| i.cov_from.is_none())),
+            load_ids(ev.instances.iter().filter(|i| !i.unloaded))
+        );
+    }
+    let _ = match (&k.nonce, matching.last(), matching.iter().rfind(|m| m.nonced)) {
+        (None, _, _) => writeln!(r, "  {NONCE_NONE}"),
+        (Some(_), Some(last), _) if last.nonced => writeln!(r, "  {NONCE_LAST}"),
+        (Some(_), _, Some(m)) => writeln!(
+            r,
+            "  A quote over the relying party's nonce covers entries up to {}: nothing extended before the nonce was \
+             issued was withheld. Later quotes are not bound to the nonce.",
+            m.k
+        ),
+        (Some(_), _, None) => writeln!(r, "  {NONCE_UNQUOTED}"),
+    };
+}
+
+fn k_section(r: &mut String, ev: &Evidence, k: &KInputs, id: &ReaderId, files: &[FileDigest]) {
     let fx = &ev.facts;
     let _ = writeln!(r, "\nsource K: kernel exec records in IMA, PCR 13 (profile K)");
     let _ = writeln!(r, "  bundle: {}", escape(k.label.as_bytes()));
@@ -447,16 +600,22 @@ fn k_section(r: &mut String, ev: &Evidence, k: &KInputs) {
             "    UNUSABLE - not a 91-byte P-256 key in the expected form: every quote excluded, every record unanchored"
         );
     }
+    let _ = writeln!(r, "  endorsement: {LOCAL_PIN}");
+    let all: Vec<&FileDigest> = files.iter().chain(&k.files).collect();
+    identity_lines(r, id, &all, &k.ak);
     let delivery = if ev.valid == 0 { "nothing arrived" } else { "direct (declared by the deployment)" };
     let _ = writeln!(r, "  delivery path: {delivery}");
+    let matching = k.matching();
     let _ = writeln!(r, "  quotes {}, valid {}", fx.quotes, fx.quotes_valid);
     let _ = writeln!(r, "  PCR-13 entries {}, attested {}", fx.entries, fx.attested);
-    let tail = if fx.tail_empty {
+    let tail = if fx.tail_empty && !matching.is_empty() {
         "a valid quote follows the last record".to_string()
     } else {
         format!("{} entries after the last valid quote: SOFTWARE, unanchored", fx.entries - fx.attested)
     };
     let _ = writeln!(r, "  tail: {tail}");
+    bound_lines(r, ev, k, &matching);
+    let _ = writeln!(r, "  RootCanInsert: {}. {KERNEL_CODE}", cap_words(Cap::RootCanInsert));
     let interval = match fx.interval_s {
         None => "not recorded".to_string(),
         Some(0) => "a single round".to_string(),
@@ -489,7 +648,7 @@ fn k_section(r: &mut String, ev: &Evidence, k: &KInputs) {
         let _ = writeln!(r, "  breaks 0");
     }
     let scope: Vec<String> = k.scope.iter().map(u32::to_string).collect();
-    let _ = writeln!(r, "  scope of the unclaimed list: uid or euid in {{{}}}", scope.join(", "));
+    let _ = writeln!(r, "  scope of the unclaimed list: uid or euid in {{{}}}; {SCOPE_DECLARED}", scope.join(", "));
     let _ = writeln!(r, "  loads {}", ev.instances.len());
     for i in &ev.instances {
         let opt = |v: Option<u64>| v.map_or("-".to_string(), |x| x.to_string());
@@ -599,7 +758,7 @@ pub fn render(run_label: &str, input: &Inputs) -> String {
 
     s_section(&mut r, &s_ev, &sf);
     if let (Some(ev), Some(k)) = (&k_ev, &input.kernel) {
-        k_section(&mut r, ev, k);
+        k_section(&mut r, ev, k, &input.reader, &input.files);
     }
 
     // claims: one outcome per claim per source

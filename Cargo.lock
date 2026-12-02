@@ -155,6 +155,7 @@ dependencies = [
  "anchorstamp-core",
  "anchorstamp-observe-audit",
  "anchorstamp-verify",
+ "sha2",
 ]
 
 [[package]]
